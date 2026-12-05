@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import socket
@@ -26,6 +27,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import quote
 
 import requests
 
@@ -149,11 +151,12 @@ def post_order(base: str, *, customer: str, order_no: str = "", items: list[tupl
     return r.headers["Location"].rstrip("/").split("/jobs/")[1]
 
 
-def spawn_server(workdir: Path, port: int):
+def spawn_server(workdir: Path, port: int, preserve_data: bool = False):
     data_dir = workdir / "data"
     upload_dir = workdir / "uploads"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    if not preserve_data:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        upload_dir.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env.update({
         "CENTRAL_DB": str(data_dir / "central.db"),
@@ -161,7 +164,7 @@ def spawn_server(workdir: Path, port: int):
         "SEED_DEMO": "0",
         "RUN_QUEUE_WORKER": "1",
         "MAX_UPLOAD_MB": "128",
-        "PYTHONPATH": str(REPO),
+        "PYTHONPATH": os.pathsep.join(x for x in (str(REPO), os.environ.get("PYTHONPATH", "")) if x),
         "TZ": "Asia/Shanghai",
     })
     log_fh = open(workdir / "server.log", "wb")  # noqa: SIM115 - 子进程日志，finally 中关闭
@@ -178,6 +181,41 @@ def spawn_server(workdir: Path, port: int):
     base = f"http://127.0.0.1:{port}"
     wait_health(base, proc)
     return proc, base, data_dir / "central.db", log_fh
+
+
+def get_store(base: str, code: str) -> dict:
+    r = requests.get(f"{base}/stores/{quote(code)}/status", timeout=10)
+    r.raise_for_status()
+    return r.json()["store"]
+
+
+def post_stop(base: str, code: str) -> None:
+    r = requests.post(f"{base}/stores/{quote(code)}/stop", allow_redirects=False, timeout=30)
+    if r.status_code not in (302, 303):
+        raise AssertionError(f"stop {code} -> {r.status_code}: {r.text[:300]}")
+
+
+def post_retire(base: str, code: str) -> None:
+    r = requests.post(f"{base}/stores/{quote(code)}/retire", allow_redirects=False, timeout=30)
+    if r.status_code not in (302, 303):
+        raise AssertionError(f"retire {code} -> {r.status_code}: {r.text[:300]}")
+
+
+def wait_status(base: str, code: str, desired: set[str], timeout: float = 180) -> dict:
+    """等待门店收件状态或最近一次停收状态落入 desired。
+
+    恢复收件后门店状态回到 open（可再次上传），而“最近停收”保留 restored，
+    因此这里两种口径都看。
+    """
+    t0 = time.time()
+    last = None
+    while time.time() - t0 < timeout:
+        last = get_store(base, code)
+        stop_status = (last.get("latest_stop") or {}).get("status")
+        if last["status"] in desired or stop_status in desired:
+            return last
+        time.sleep(0.2)
+    raise TimeoutError(f"store {code} status not in {desired}: {last}")
 
 
 def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -> None:
@@ -289,7 +327,6 @@ def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -
     if db_path:
         after_conc = counts(db_path)
         new_orders = after_conc["orders"] - (before_conc["orders"] if before_conc else 0)
-        # 基线已含场景 1 的前置 DUP-001 与 ST-A 3 单；本段新增：12 并发中心单 + 30000 压测合库单
         expected_new = N + 30000
         rep.check("并发段订单总数与预期一致（12 并发开单 + 30000 压测合库）",
                   new_orders == expected_new, f"new_orders={new_orders} expected={expected_new}")
@@ -306,7 +343,7 @@ def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -
     rep.check("失败原因明确提示找不到原单且整批不生效",
               "找不到原单" in batch_bad["message"] and "全部不生效" in batch_bad["message"], "")
 
-    time.sleep(0.5)  # 等批次/任务状态落库
+    time.sleep(0.5)
     after_bad = counts(db_path) if db_path else None
     if before_bad and after_bad:
         rep.check("失败批次未写入任何订单/明细/对照（计数不变）",
@@ -354,7 +391,6 @@ def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -
     landing = requests.get(f"{base}{loc_r2}", timeout=10)
     rep.check("首次批次页提示“首次记录·重复上传”", landing.status_code == 200 and "首次" in landing.text, "")
 
-    # 再重传场景 1 的 good.db / ST-A，也应回到 bid_a
     bid_a2, loc_a2 = upload_file(base, good, "ST-A", "自测A店")
     rep.check("不同样例文件重传同样命中首次批次", bid_a2 == bid_a and "reused=1" in loc_a2, f"{loc_a2}")
 
@@ -372,7 +408,154 @@ def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -
         finally:
             con.close()
 
-    # ------------------------------------------------------------ 5. 完整性
+    # ------------------------------------------------------------ 5. 停收 / 上传交错 / 失败补交 / 重传 / 退役
+    # ST01：大分库先登记成功（合库中），随即停收 → 该批次成为停收成员并继续合库
+    inter = workdir / "intake_interleave.db"
+    write_stress_branch(inter, "ST01", order_count=8000, items_per_order=1)
+    bid_i, _ = upload_file(base, inter, "ST01", "停收交错店")
+    st = get_store(base, "ST01")
+    rep.check("停收前门店为正常收件", st["status"] == "open", st["status"])
+    post_stop(base, "ST01")
+    st = get_store(base, "ST01")
+    members = {m["id"]: m["status"] for m in (st.get("detail") or {}).get("members", [])}
+    rep.check("批次登记先于停收 → 停收看见该批次并继续合库",
+              st["status"] in ("stopping", "retirable") and bid_i in members,
+              f"status={st['status']} members={members}")
+
+    # 停收（含可退役）后：同一文件重传仍回到原批次页；新文件被拒
+    bid_i2, loc_i2 = upload_file(base, inter, "ST01", "停收交错店")
+    rep.check("停收后重传本店已受理的同一文件回到原批次页",
+              bid_i2 == bid_i and "reused=1" in loc_i2, f"{bid_i2} {loc_i2}")
+    newfile = workdir / "intake_new_after_stop.db"
+    write_simple_branch(newfile, store_code="ST01", store_name="停收交错店", order_nos=["N-1"])
+    with open(newfile, "rb") as fh:
+        r = requests.post(
+            f"{base}/merge/upload",
+            data={"store_code": "ST01", "store_name": "停收交错店"},
+            files={"branch_file": (newfile.name, fh, "application/octet-stream")},
+            allow_redirects=True, timeout=60,
+        )
+    rep.check("停收后拒收新的分库文件（页面提示已停止受理）",
+              "已停止受理新的分库文件" in r.text, f"http={r.status_code}")
+
+    batch_i = wait_batch(base, bid_i, timeout=120)
+    rep.check("停收时已登记批次的合库继续进行并成功",
+              batch_i["status"] == "succeeded" and batch_i["inserted_orders"] == 8000,
+              f"{batch_i['status']} orders={batch_i.get('inserted_orders')}")
+    st = wait_status(base, "ST01", {"retirable"})
+    rep.check("停收成员全部成功 → 门店显示可退役", st["status"] == "retirable", st["status"])
+    post_retire(base, "ST01")
+    st = get_store(base, "ST01")
+    rep.check("确认退役后门店状态为已退役", st["status"] == "retired", st["status"])
+    sib = workdir / "intake_after_retire.db"
+    write_simple_branch(sib, store_code="ST01", store_name="停收交错店", order_nos=["Z-1"])
+    with open(sib, "rb") as fh:
+        r = requests.post(
+            f"{base}/merge/upload",
+            data={"store_code": "ST01", "store_name": "停收交错店"},
+            files={"branch_file": (sib.name, fh, "application/octet-stream")},
+            allow_redirects=True, timeout=60,
+        )
+    rep.check("退役后拒收新文件", "已停止受理新的分库文件" in r.text, f"http={r.status_code}")
+
+    # ST02：停收与上传真并发 —— 以“批次登记成功”和“停收生效”的先后为准。
+    prior = workdir / "race_prior.db"
+    write_simple_branch(prior, store_code="ST02", store_name="交错竞态店", order_nos=["P-1"])
+    bid_prior, _ = upload_file(base, prior, "ST02", "交错竞态店")
+    assert wait_batch(base, bid_prior)["status"] == "succeeded"
+
+    race = workdir / "race_new.db"
+    write_simple_branch(race, store_code="ST02", store_name="交错竞态店", order_nos=["R-NEW-1"])
+
+    def race_upload() -> tuple[str, str]:
+        with open(race, "rb") as fh:
+            r = requests.post(
+                f"{base}/merge/upload",
+                data={"store_code": "ST02", "store_name": "交错竞态店"},
+                files={"branch_file": (race.name, fh, "application/octet-stream")},
+                allow_redirects=False, timeout=120,
+            )
+        return str(r.status_code), r.headers.get("Location", "")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_up = pool.submit(race_upload)
+        fut_stop = pool.submit(post_stop, base, "ST02")
+        fut_stop.result()
+        up_code, up_loc = fut_up.result()
+
+    st = get_store(base, "ST02")
+    if "/batches/" in up_loc:
+        bid_race = int(up_loc.split("/batches/")[1].split("?")[0])
+        members = {m["id"]: m["status"] for m in (st.get("detail") or {}).get("members", [])}
+        rep.check("交错竞态：上传先登记成功 → 批次被停收看见并继续合库",
+                  st["status"] in ("stopping", "retirable") and bid_race in members,
+                  f"status={st['status']} bid={bid_race} members={members}")
+        br = wait_batch(base, bid_race, timeout=120)
+        rep.check("交错竞态：已登记批次最终合库成功", br["status"] == "succeeded",
+                  f"{br['status']} {br.get('message','')[:80]}")
+    else:
+        rep.check("交错竞态：停收先生效 → 新文件被拒且未留下批次",
+                  "已停止受理新的分库文件" in requests.get(f"{base}/", timeout=10).text or up_code in ("302", "303"),
+                  f"up_http={up_code} loc={up_loc} status={st['status']}")
+        con2 = sqlite3.connect(str(db_path)) if db_path else None
+        if con2 is not None:
+            try:
+                n = con2.execute("SELECT COUNT(*) FROM merge_batches WHERE store_code='ST02'").fetchone()[0]
+                rep.check("交错竞态：被拒上传没有登记新批次", n == 1, f"batches={n}")
+            finally:
+                con2.close()
+    st = wait_status(base, "ST02", {"retirable"})
+    rep.check("交错竞态后门店可退役（无未完成批次）", st["status"] == "retirable", st["status"])
+    post_retire(base, "ST02")
+    rep.check("交错竞态门店可正常退役", get_store(base, "ST02")["status"] == "retired", "")
+
+    # ST03-R：失败补交 —— 停收时登记成功的批次失败 → 恢复收件 → 补交成功 → 再次停收 → 退役
+    bid_bad3, _ = upload_file(base, bad, "ST03-R", "补交演示店")
+    post_stop(base, "ST03-R")
+    b3 = wait_batch(base, bid_bad3, timeout=60)
+    st = wait_status(base, "ST03-R", {"restored", "retirable"})
+    rep.check("停收时登记的批次失败 → 门店恢复收件",
+              b3["status"] == "failed" and (st.get("latest_stop") or {}).get("status") == "restored",
+              f"batch={b3['status']} store={st['status']} stop={(st.get('latest_stop') or {}).get('status')}")
+    failures = (st.get("detail") or {}).get("failures", [])
+    rep.check("恢复收件页列出失败批次", any(f["id"] == bid_bad3 for f in failures),
+              f"failures={[f['id'] for f in failures]}")
+    fixed = workdir / "st03_fixed.db"
+    write_simple_branch(fixed, store_code="ST03-R", store_name="补交演示店",
+                        order_nos=["FIX-1", "FIX-2"], products_per_order=1)
+    bid_fix, _ = upload_file(base, fixed, "ST03-R", "补交演示店")
+    bfix = wait_batch(base, bid_fix)
+    rep.check("恢复收件后补交新文件合库成功", bfix["status"] == "succeeded" and bfix["inserted_orders"] == 2,
+              f"{bfix['status']} orders={bfix.get('inserted_orders')}")
+    post_stop(base, "ST03-R")
+    st = wait_status(base, "ST03-R", {"retirable"})
+    rep.check("补交成功后再次发起停收 → 可退役（较早失败已被补交覆盖）", st["status"] == "retirable", st["status"])
+    post_retire(base, "ST03-R")
+    rep.check("补交门店退役成功", get_store(base, "ST03-R")["status"] == "retired", "")
+    if db_path:
+        con2 = sqlite3.connect(str(db_path))
+        try:
+            fix_orders = con2.execute("SELECT COUNT(*) FROM orders WHERE store_code='ST03-R'").fetchone()[0]
+            bad_orders = con2.execute(
+                "SELECT COUNT(*) FROM orders WHERE store_code='ST03-R' AND batch_id=?", (bid_bad3,)
+            ).fetchone()[0]
+            rep.check("失败批次仍未写入订单，补交批次订单正确",
+                      fix_orders == 2 and bad_orders == 0, f"fix_orders={fix_orders} bad_orders={bad_orders}")
+        finally:
+            con2.close()
+
+    # ST04：失败且未补交 —— 停收后恢复收件，可再次发起
+    bid_bad4, _ = upload_file(base, bad, "ST04", "失败待补交店")
+    post_stop(base, "ST04")
+    b4 = wait_batch(base, bid_bad4, timeout=60)
+    st = wait_status(base, "ST04", {"restored"}, timeout=60)
+    rep.check("失败批次导致恢复收件（ST04）",
+              b4["status"] == "failed" and (st.get("latest_stop") or {}).get("status") == "restored",
+              f"batch={b4['status']} store={st['status']} stop={(st.get('latest_stop') or {}).get('status')}")
+    rep.check("恢复收件后门店可再次发起停收（状态为 open）", get_store(base, "ST04")["status"] == "open",
+              get_store(base, "ST04")["status"])
+
+    # ------------------------------------------------------------ 6. 完整性
     if db_path:
         con = sqlite3.connect(str(db_path))
         try:
@@ -390,6 +573,93 @@ def run_scenarios(base: str, db_path: Path | None, workdir: Path, rep: Report) -
                       f"orphan_items={orphan_items} map_orphan={map_orphan} dup_nos={dup_nos}")
         finally:
             con.close()
+
+
+def restart_scenarios(db_path: Path, workdir: Path, rep: Report) -> None:
+    """带原数据卷重启：原停收与未完批次继续处理。
+
+    用与前一段完全相同的 CENTRAL_DB 启动第二个 gunicorn 进程；在停机前人为把
+    一个批次/任务留在 processing/running 状态（模拟进程被杀），重启后应：
+    - running 任务恢复为 queued 并重新执行；
+    - processing 批次重新入队并完成；
+    - 原 stopping 停收按批次的最终结果落到 retirable/restored。
+    """
+    con = sqlite3.connect(str(db_path))
+    try:
+        # 插入一个“重启前已登记但进程中断”的批次：文件随后写入同目录
+        inter_file = workdir / "restart_inflight.db"
+        write_stress_branch(inter_file, "ST-RS", order_count=4000, items_per_order=1)
+        digest = hashlib.sha256(inter_file.read_bytes()).hexdigest()
+        batch_id = con.execute(
+            """INSERT INTO merge_batches(batch_uuid, store_code, store_name, filename, file_path,
+                   file_sha256, file_size, status, created_at, started_at)
+               VALUES (?, 'ST-RS', '重启验证店', ?, ?, ?, ?, 'processing', ?, ?)""",
+            (f"restart-{int(time.time())}", inter_file.name, str(inter_file), digest,
+             inter_file.stat().st_size, "2026-12-05 00:00:00.000", "2026-12-05 00:00:01.000"),
+        ).lastrowid
+        job_uuid = f"restart-job-{int(time.time())}"
+        job_id = con.execute(
+            """INSERT INTO jobs(job_uuid, kind, status, payload, enqueued_at, enqueued_ms,
+                   started_at, started_ms)
+               VALUES (?, 'merge', 'running', ?, ?, 0, ?, 0)""",
+            (job_uuid, json.dumps({"batch_id": batch_id}), "2026-12-05 00:00:00.000",
+             "2026-12-05 00:00:01.000"),
+        ).lastrowid
+        con.execute("UPDATE merge_batches SET job_id=? WHERE id=?", (job_id, batch_id))
+        con.commit()
+    finally:
+        con.close()
+
+    port = free_port()
+    proc2, base2, _db2, log2 = spawn_server(workdir, port, preserve_data=True)
+    try:
+        # 重启后恢复逻辑应已把批次重新入队并处理完
+        b = wait_batch(base2, int(batch_id), timeout=120)
+        rep.check("重启后未完成批次继续合库并成功",
+                  b["status"] == "succeeded" and b["inserted_orders"] == 4000,
+                  f"batch={b['status']} orders={b.get('inserted_orders')}")
+        rep.check("重启后原 running 任务被恢复并完成",
+                  requests.get(f"{base2}/jobs/{job_uuid}/status", timeout=10).json()["job"]["status"] == "succeeded",
+                  "job recovered")
+        post_stop(base2, "ST-RS")
+        st = wait_status(base2, "ST-RS", {"retirable", "stopping"}, timeout=30)
+        st = wait_status(base2, "ST-RS", {"retirable"})
+        rep.check("重启后新发起的停收正常判定（无未完成批次→可退役）", st["status"] == "retirable", st["status"])
+
+        # 重启后继续推进原有停收：ST04 仍是 restored（失败未补交），状态不丢
+        st4 = get_store(base2, "ST04")
+        rep.check("重启后原“恢复收件”停收状态保留（门店已回正常收件）",
+                  st4["status"] == "open" and (st4.get("latest_stop") or {}).get("status") == "restored",
+                  f"store={st4['status']} stop={(st4.get('latest_stop') or {}).get('status')}")
+        st1 = get_store(base2, "ST01")
+        rep.check("重启后原“已退役”状态保留", st1["status"] == "retired", st1["status"])
+        # 其他门店照常：中心开单、查单
+        uj = post_order(base2, customer="重启后开单客户")
+        jj = wait_job(base2, uj)
+        rep.check("重启后中心开单照常", jj["status"] == "succeeded", jj.get("error", ""))
+        lk = requests.get(f"{base2}/api/lookup", params={"store_code": "ST-A", "original_no": "DUP-001"}, timeout=10)
+        rep.check("重启后客服查单照常", lk.status_code == 200 and lk.json()["mapping"]["central_order_no"] == "DUP-001-ST-A", "")
+        other = workdir / "other_store_after_restart.db"
+        write_simple_branch(other, store_code="ST-OK", store_name="重启后其他门店", order_nos=["OK-1"])
+        bid_ok, _ = upload_file(base2, other, "ST-OK", "重启后其他门店")
+        b_ok = wait_batch(base2, bid_ok)
+        rep.check("重启后其他门店合库照常", b_ok["status"] == "succeeded", b_ok.get("message", ""))
+    finally:
+        proc2.terminate()
+        try:
+            proc2.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc2.kill()
+        log2.close()
+
+    # 重启后的数据完整性
+    con = sqlite3.connect(str(db_path))
+    try:
+        integ = con.execute("PRAGMA integrity_check").fetchone()[0]
+        dup = con.execute("SELECT COUNT(*) FROM (SELECT order_no FROM orders GROUP BY order_no HAVING COUNT(*)>1)").fetchone()[0]
+        rep.check("重启后数据库完整性 ok 且无重复单号", integ == "ok" and dup == 0, f"integ={integ} dup={dup}")
+    finally:
+        con.close()
 
 
 def main() -> int:
@@ -417,6 +687,16 @@ def main() -> int:
             print(f"gunicorn started at {base} (db={db_path})", flush=True)
 
         run_scenarios(base, db_path, workdir, rep)
+        if db_path is not None and not args.base_url:
+            # 停掉第一段进程，带同一数据目录重启，验证原停收与未完批次续跑
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+            proc = None
+            restart_scenarios(db_path, workdir, rep)
     except Exception as exc:  # noqa: BLE001
         rep.check("自测脚本未发生异常", False, f"{type(exc).__name__}: {exc}")
         import traceback

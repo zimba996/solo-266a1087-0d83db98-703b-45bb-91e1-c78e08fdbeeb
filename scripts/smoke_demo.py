@@ -77,7 +77,7 @@ def main() -> int:
         "UPLOAD_DIR": str(up_dir),
         "SEED_DEMO": "1",
         "RUN_QUEUE_WORKER": "1",
-        "PYTHONPATH": str(REPO),
+        "PYTHONPATH": os.pathsep.join(x for x in (str(REPO), os.environ.get("PYTHONPATH", "")) if x),
         "TZ": "Asia/Shanghai",
     }
     log = open(work / "server.log", "wb")  # noqa: SIM115 - 子进程日志，finally 中关闭
@@ -129,13 +129,53 @@ def main() -> int:
         if m3.status_code != 404:
             failures.append(f"ST03 lookup expected 404 got {m3.status_code}")
 
+        # 停收 / 失败恢复 / 补交 / 退役（Compose 演示的核心新流程）
+        r = requests.post(f"{base}/stores/ST03/stop", allow_redirects=False, timeout=30)
+        if r.status_code not in (302, 303):
+            failures.append(f"stop ST03 -> {r.status_code}")
+        st = requests.get(f"{base}/stores/ST03/status", timeout=10).json()["store"]
+        stop_status = (st.get("latest_stop") or {}).get("status")
+        ok_stop = st["status"] == "open" and stop_status == "restored"
+        print(f"[{'ok' if ok_stop else 'FAIL'}] ST03 停收判定：门店={st['status']} 最近停收={stop_status}（失败→恢复收件）")
+        if not ok_stop:
+            failures.append(f"ST03 stop: {st['status']}/{stop_status}")
+        fail_ids = [f["id"] for f in (st.get("detail") or {}).get("failures", [])]
+        if not fail_ids:
+            failures.append("ST03 恢复收件页未列出失败批次")
+
+        b4, _ = upload(base, "branch_store_03_fixed.db", "ST03")
+        r4 = wait_batch(base, b4)
+        ok4b = r4["status"] == "succeeded" and r4["inserted_orders"] == 3
+        print(f"[{'ok' if ok4b else 'FAIL'}] ST03 补交 fixed 样例：{r4['status']} orders={r4['inserted_orders']}")
+        if not ok4b:
+            failures.append(f"ST03 retry batch: {r4}")
+
+        requests.post(f"{base}/stores/ST03/stop", allow_redirects=False, timeout=30)
+        st = requests.get(f"{base}/stores/ST03/status", timeout=10).json()["store"]
+        ok_retirable = st["status"] == "retirable"
+        print(f"[{'ok' if ok_retirable else 'FAIL'}] 补交后再次停收 → {st['status']}（可退役）")
+        if not ok_retirable:
+            failures.append(f"ST03 second stop: {st['status']}")
+        requests.post(f"{base}/stores/ST03/retire", allow_redirects=False, timeout=30)
+        st = requests.get(f"{base}/stores/ST03/status", timeout=10).json()["store"]
+        print(f"[{'ok' if st['status'] == 'retired' else 'FAIL'}] 确认退役 → {st['status']}")
+        if st["status"] != "retired":
+            failures.append(f"ST03 retire: {st['status']}")
+        # 退役后重传已受理文件仍回到原批次页（new file 被拒）
+        b4b, loc4b = upload(base, "branch_store_03_fixed.db", "ST03")
+        ok_reuse = b4b == b4 and "reused=1" in loc4b
+        print(f"[{'ok' if ok_reuse else 'FAIL'}] 退役后重传已受理文件回到批次#{b4} loc={loc4b}")
+        if not ok_reuse:
+            failures.append("retired reupload idempotency")
+
         b1b, loc1b = upload(base, "branch_store_01.db", "ST01")
         ok4 = b1b == b1 and "reused=1" in loc1b
         print(f"[{'ok' if ok4 else 'FAIL'}] 重传 store_01 回到首次批次 #{b1} (loc={loc1b})")
         if not ok4:
             failures.append("reupload idempotency")
 
-        for path in ("/", "/lookup", "/orders/new", "/orders", f"/batches/{b1}", "/jobs/nonexistent"):
+        for path in ("/", "/lookup", "/orders/new", "/orders", "/stores", "/stores/ST03",
+                     f"/batches/{b1}", "/jobs/nonexistent"):
             code = requests.get(base + path, timeout=10).status_code
             expected = 404 if path.endswith("/jobs/nonexistent") else 200
             if code != expected:

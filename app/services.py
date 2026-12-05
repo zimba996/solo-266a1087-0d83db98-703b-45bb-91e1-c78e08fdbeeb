@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sqlite3
 import time
 import uuid
@@ -18,7 +19,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .db import connect, now_ms, now_text  # noqa: F401  (now_ms 供外部复用)
+from . import intake
+from .db import connect, now_ms, now_text
 
 
 class MergeError(Exception):
@@ -304,24 +306,50 @@ def create_batch(
     sha256: str,
     file_size: int,
 ) -> int:
+    """登记新批次 + 入队合并任务。
+
+    与“发起停收”在同一把 BEGIN IMMEDIATE 锁内串行：若停收先生效，这里看到门店
+    非正常收件并抛出 StoreIntakeClosedError（调用方回滚/清理临时文件）；
+    若批次登记先完成，则会进入停收生效时“已登记但尚未完成”的快照并继续合库。
+    同时在同一事务内写入 merge 任务行，避免“批次已登记却没任务”的窗口。
+    """
     con = connect(db_path, autocommit=True)
     try:
-        cur = con.execute(
-            """INSERT INTO merge_batches(
-                   batch_uuid, store_code, store_name, filename, file_path,
-                   file_sha256, file_size, status, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)""",
-            (new_batch_uuid(), store_code, store_name, filename, str(file_path),
-             sha256, file_size, now_text()),
-        )
-        con.execute(
-            """INSERT INTO stores(store_code, store_name, created_at) VALUES (?, ?, ?)
-               ON CONFLICT(store_code) DO UPDATE SET
-                 store_name = CASE WHEN excluded.store_name <> ''
-                                   THEN excluded.store_name ELSE stores.store_name END""",
-            (store_code, store_name, now_text()),
-        )
-        return int(cur.lastrowid)
+        con.execute("BEGIN IMMEDIATE")
+        try:
+            intake.require_open_for_new_batch(con, store_code)
+            cur = con.execute(
+                """INSERT INTO merge_batches(
+                       batch_uuid, store_code, store_name, filename, file_path,
+                       file_sha256, file_size, status, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?)""",
+                (new_batch_uuid(), store_code, store_name, filename, str(file_path),
+                 sha256, file_size, now_text()),
+            )
+            batch_id = int(cur.lastrowid)
+            job_uuid = uuid.uuid4().hex
+            job_cur = con.execute(
+                """INSERT INTO jobs(job_uuid, kind, status, payload, enqueued_at, enqueued_ms)
+                   VALUES (?, 'merge', 'queued', ?, ?, ?)""",
+                (job_uuid, json.dumps({"batch_id": batch_id}, ensure_ascii=False),
+                 now_text(), now_ms()),
+            )
+            job_id = int(job_cur.lastrowid)
+            con.execute(
+                "UPDATE merge_batches SET job_id=? WHERE id=?", (job_id, batch_id),
+            )
+            con.execute(
+                """INSERT INTO stores(store_code, store_name, created_at) VALUES (?, ?, ?)
+                   ON CONFLICT(store_code) DO UPDATE SET
+                     store_name = CASE WHEN excluded.store_name <> ''
+                                       THEN excluded.store_name ELSE stores.store_name END""",
+                (store_code, store_name, now_text()),
+            )
+            con.execute("COMMIT")
+        except Exception:
+            _rollback_if_active(con)
+            raise
+        return batch_id
     finally:
         con.close()
 
@@ -486,13 +514,38 @@ def run_merge(db_path: str | Path, batch_id: int, job_id: int | None = None) -> 
 
     校验在事务外完成；所有写入在单个 IMMEDIATE 事务内，失败整体回滚，
     随后把批次状态落为 failed（批次自身的状态记录不属于“订单/明细/对照”数据）。
+    批次到达终态后推进把它作为成员的停收（全部成功→可退役；有失败→恢复收件）。
+    已是终态的批次再次被调度时直接返回（重启恢复后重复执行安全）。
     """
     db_path = str(db_path)
+    try:
+        return _run_merge_once(db_path, batch_id, job_id)
+    finally:
+        # 批次可能成功、也可能已落 failed（异常向上抛给队列）；两种终态都要推进停收。
+        # 未落终态（进程中断）时这里保持 waiting，重启后由 worker 兜底轮询继续推进。
+        intake.reconcile_batch(db_path, batch_id)
+
+
+def _run_merge_once(db_path: str, batch_id: int, job_id: int | None) -> dict[str, Any]:
     con = connect(db_path, autocommit=True)
     try:
         batch = con.execute("SELECT * FROM merge_batches WHERE id=?", (batch_id,)).fetchone()
         if batch is None:
             raise MergeError(f"合库批次不存在: id={batch_id}")
+
+        if batch["status"] in ("succeeded", "failed"):
+            # 重启后队列重放：批次已终态，不再重复迁入
+            return {
+                "batch_id": batch_id,
+                "store_code": batch["store_code"],
+                "inserted_orders": batch["inserted_orders"],
+                "inserted_items": batch["inserted_items"],
+                "renumbered": batch["renumbered"],
+                "skipped_existing": batch["skipped_existing"],
+                "mappings_count": batch["mappings_count"],
+                "message": batch["message"],
+                "already_finished": True,
+            }
 
         con.execute(
             "UPDATE merge_batches SET status='processing', started_at=?, "
@@ -540,6 +593,8 @@ def run_merge(db_path: str | Path, batch_id: int, job_id: int | None = None) -> 
             )
             con.execute("COMMIT")
         except Exception as exc:
+            # 回滚会把 status='processing' 一并撤销，批次会回到 queued；
+            # 必须另外落 failed，避免重启恢复后重复处理。
             _rollback_if_active(con)
             kind = getattr(exc, "kind", "merge_error")
             mark_batch_failed(db_path, batch_id, kind, f"{type(exc).__name__}: {exc}")
@@ -547,6 +602,8 @@ def run_merge(db_path: str | Path, batch_id: int, job_id: int | None = None) -> 
 
         return {"batch_id": batch_id, "store_code": batch["store_code"], **stats, "message": message}
     finally:
+        # 进程中断时批次可能停在 processing；queue 启动恢复会把 processing 批次重置为
+        # queued 并重新入队（合库事务可重跑）。
         con.close()
 
 

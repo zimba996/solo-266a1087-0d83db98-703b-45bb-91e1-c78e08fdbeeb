@@ -13,7 +13,33 @@
   <div class="stat-card"><div class="label">单号对照条数</div><div class="value">{{ stats.mappings }}</div></div>
   <div class="stat-card"><div class="label">合库成功 / 失败批次</div>
     <div class="value">{{ stats.batches_ok }} <span class="muted" style="font-size:15px">/ {{ stats.batches_failed }}</span></div></div>
+  <div class="stat-card"><div class="label">停收等待 / 可退役门店</div>
+    <div class="value">{{ stats.stopping }} <span class="muted" style="font-size:15px">/ {{ stats.retirable }}</span></div></div>
 </div>
+
+{% if intake_rows %}
+<section class="card">
+  <div class="card-title"><h2>门店停收状态</h2>
+    <a class="btn btn-secondary btn-sm" href="{{ url_for('main.stores_page') }}">管理门店停收/退役 →</a>
+  </div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>门店</th><th>名称</th><th>收件状态</th><th>最近停收</th><th></th></tr></thead>
+      <tbody>
+      {% for s in intake_rows %}
+        <tr>
+          <td class="mono"><strong>{{ s.store_code }}</strong></td>
+          <td>{{ s.store_name or '—' }}</td>
+          <td><span class="badge badge-intake-{{ s.status }}">{{ intake_labels.get(s.status, s.status) }}</span></td>
+          <td class="small muted">{{ (s.waiting_stops|string) ~ ' 次等待中' if s.waiting_stops else '—' }}</td>
+          <td><a class="btn btn-secondary btn-sm" href="{{ url_for('main.store_detail', store_code=s.store_code) }}">查看</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
 
 <div class="grid grid-2">
   <section class="card">
@@ -49,7 +75,9 @@
       <strong>演示样例（仓库 <code class="schema">samples/</code> 目录，Docker 启动后可直接上传）：</strong><br>
       · <code class="mono">branch_store_01.db</code>（ST01 城南店，含与中心演示单重号的 SO-1001）<br>
       · <code class="mono">branch_store_02.db</code>（ST02 城北店，含重号 SO-1002）<br>
-      · <code class="mono">branch_bad_orphan.db</code>（ST03 含孤儿明细，用于验证整批失败回滚）
+      · <code class="mono">branch_bad_orphan.db</code>（ST03 含孤儿明细，用于验证整批失败回滚）<br>
+      · <code class="mono">branch_store_03_fixed.db</code>（ST03 补交重试文件，已验证通过）<br>
+      · 门店交完最后一份分库后，到 <a href="{{ url_for('main.stores_page') }}">门店停收/退役</a> 发起停收。
     </div>
   </section>
 

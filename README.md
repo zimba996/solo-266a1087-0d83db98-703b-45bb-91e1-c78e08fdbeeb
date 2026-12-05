@@ -15,7 +15,13 @@
 | 以入库先后判定重号 | 合库时以中心库已存在 `order_no` 集合为准；在先的中心单/更早批次保留单号，后来的旧单换号 |
 | 同一门店重传同一文件返回首次单号对照 | `merge_batches` 上 `UNIQUE(store_code, file_sha256)`；上传先算 SHA-256 命中即 302 回首次批次（`?reused=1`），并处理并发竞态 |
 | Docker Compose 可启动 + 演示样例 | `Dockerfile`、`docker-compose.yml`、`samples/branch_*.db`（含成功、重号、孤儿失败三类样例） |
-| 自测并发开单、合库失败、重传 | `tests/`（15 个 pytest）、`scripts/selftest.py`（真实 gunicorn E2E 27 项断言）、`scripts/smoke_demo.py`（提交样例冒烟） |
+| 门店停收后拒收新文件，已登记未完批次继续合库，全部成功才可退役 | `app/intake.py` 状态机；`POST /stores/<code>/stop` 在 `BEGIN IMMEDIATE` 内登记快照；`app/routes.py` 上传路径先查哈希幂等再校验门店收件状态 |
+| 上传与停收交错以“批次登记成功 / 停收生效”先后为准 | 批次登记与停收状态变更共用中心库 `BEGIN IMMEDIATE`：先提交者决定后来者被接受或拒绝；停收快照成员=生效时 queued/processing 的批次，二者继续合库 |
+| 停收后重传本店已受理的同一文件回到原批次页 | 停在“哈希幂等”判断之前，`UNIQUE(store_code, file_sha256)` 命中即 302 到首次批次（`reused=1`），不登记新批次 |
+| 停收批次失败 → 列出失败批次并恢复收件，供补交后再次发起 | `intake._finalize_stop`：成员全部完成后若有失败落 `restored` 且门店回到 `open`；`store_detail` 展示失败批次；补交后更晚成功的批次会覆盖较早失败，再次停收可直接退役 |
+| 带原数据卷重启继续处理原停收与未完批次 | 停收状态全部落库；`JobQueue._recover_pending` 把 running 任务与停在 processing 的批次重新入队；启动时 `intake.reconcile_all_stops`，worker 空闲时兜底调和 |
+| 其他门店的合库、中心开单、客服查单照常 | 停收只写本店 `store_intake`/`intake_stops`，不改动中心订单/对照；E2E 重启后验证其他门店上传、开单、查单 |
+| 自测并发开单、合库失败、重传、停收交错、失败补交、重启 | `tests/`（27 个 pytest）、`scripts/selftest.py`（真实 gunicorn E2E 56 项断言，含带原库重启）、`scripts/smoke_demo.py`（样例 + 停收/补交/退役演示） |
 
 ## 目录结构
 
@@ -27,13 +33,14 @@
 │   ├── db.py              # SQLite 连接（WAL / busy_timeout）与建表
 │   ├── schema.sql         # 中心库表结构
 │   ├── queue.py           # 持久化任务队列（单 worker、等待计时、重启恢复）
+│   ├── intake.py          # 门店停收/退役状态机、失败补交、启动调和
 │   ├── services.py        # 分库校验、原子合库、换号、中心开单、查单
 │   ├── samplegen.py       # 演示/压测分库生成器
 │   ├── seed.py            # Compose 首次启动的中心演示单
 │   ├── routes.py          # 页面与 JSON API
-│   ├── templates/         # 中文页面（合库/批次/查单/开单/任务/订单）
+│   ├── templates/         # 中文页面（合库/批次/查单/开单/任务/订单/停收退役）
 │   └── static/            # 样式与轮询/明细编辑器脚本
-├── samples/               # 随仓库分发的 3 个演示分库 + 说明
+├── samples/               # 随仓库分发的 4 个演示分库 + 说明
 ├── scripts/
 │   ├── make_samples.py    # 重新生成样例 / 压测分库
 │   ├── selftest.py        # 端到端自测（自动拉起 gunicorn）
@@ -55,6 +62,7 @@ docker compose up --build
 ```
 
 - 中心库与上传原件持久化在宿主机 `./data`（卷挂载 `/app/data`）；
+  重启容器（`docker compose restart` / 带原卷 `up -d`）会继续推进原停收与未完批次；
 - 首次启动 `SEED_DEMO=1` 会写入两张中心演示单 `SO-1001`、`SO-1002`（入库在先）；
 - 容器以 `gunicorn -w 1 -k gthread --threads 8` 运行，后台队列线程在同一进程内串行处理任务
   （**不要把 `WEB_CONCURRENCY` 调到 >1**，队列的 FIFO 串行与等待语义依赖单进程）。
@@ -66,8 +74,13 @@ docker compose up --build
 3. 上传 `samples/branch_bad_orphan.db`（门店 `ST03`）→ 批次失败，提示孤儿明细，查单为空；
 4. 再次上传 `branch_store_01.db` → 直接回到首次批次 `#1`，提示“首次记录·重复上传”；
 5. 在“中心开单”提交订单，任务页实时跳动等待秒数，完成后显示实际等待（排队+处理）。
+6. 打开“门店停收/退役”：对 `ST03` 发起停收 → 因失败批次恢复收件并列出失败批次；
+   补传 `samples/branch_store_03_fixed.db` → 成功；再次发起停收 → 显示可退役 → 确认退役；
+   退役后再传该文件仍回到原批次页，新文件被拒。
+7. 重演上传与停收交错：在大文件合库进行中发起停收（或先停收再上传），页面会按谁先提交给出结果。
 
 停止：`docker compose down`（数据保留在 `./data`；如需重置删除 `./data` 后重新启动）。
+带原数据卷重启：`docker compose restart web`，原停收与未完批次会继续处理。
 
 ## 方式二：本地运行
 
@@ -127,6 +140,11 @@ CENTRAL_DB=./data/central.db UPLOAD_DIR=./data/uploads SEED_DEMO=1 \
 | `GET /orders/<id>` | 订单详情（含对照信息与明细） |
 | `GET /jobs/<uuid>` / `GET /jobs/<uuid>/status` | 排队任务页 / 状态与等待时长 JSON |
 | `GET /api/queue` / `GET /api/health` | 队列计数 / 健康检查（含 worker 存活） |
+| `GET /stores` | 门店停收/退役总览（按状态、最近停收筛选） |
+| `GET /stores/<store_code>` | 门店详情：停收快照成员、失败补交清单、全部批次 |
+| `POST /stores/<store_code>/stop` | 发起停收（拒收新文件；登记时未完成批次继续合库） |
+| `POST /stores/<store_code>/retire` | 确认退役（仅“可退役”状态允许） |
+| `GET /stores/<store_code>/status` | 门店状态 JSON（停收页轮询） |
 
 ## 并发与一致性设计要点
 
@@ -134,8 +152,11 @@ CENTRAL_DB=./data/central.db UPLOAD_DIR=./data/uploads SEED_DEMO=1 \
   合库是一个 `BEGIN IMMEDIATE` 大事务，开单也是独立短事务。
 - 上传请求线程只做保存、哈希、批次/任务行写入（短事务）；合库期间并发开单的任务行可正常提交，
   任务在 FIFO 队列中等待，`queue_wait_ms`（开始−提交）与 `total_wait_ms`（完成−提交）如实记录。
-- 任务状态持久化在 `jobs` 表；进程重启时残留 `running` 重置为 `queued` 并恢复队列
-  （合库/开单均事务化，重跑安全）；任务领取带 `status='queued'` 条件原子更新。
+- 任务状态持久化在 `jobs` 表；进程重启时残留 `running` 重置为 `queued`、停在 `processing`
+  的合库批次重新入队并完整重跑（合库/开单均事务化，重跑安全）；任务领取带 `status='queued'`
+  条件原子更新。重复调度已终态批次时直接返回，不会重复迁入。
+- 批次登记与 `merge` 任务行在**同一个** `BEGIN IMMEDIATE` 事务内写入，同时校验门店收件状态；
+  停收/退役状态变更也走同一把锁，因此“上传 vs 停收”的先后由事务提交顺序决定，不存在半登记状态。
 - 重号判定集合在合库事务开始时快照中心全部 `order_no`，事务内把本批已分配号也加入集合，
   保证批内不撞号；换号生成器对 `原号-门店` 再撞号追加 `-2/-3`。
 
@@ -144,14 +165,16 @@ CENTRAL_DB=./data/central.db UPLOAD_DIR=./data/uploads SEED_DEMO=1 \
 ```bash
 pip install -r requirements-dev.txt
 
-# 1) 单元/集成测试（15 项：换号规则、孤儿回滚、重传幂等、并发入队、表单流程等）
+# 1) 单元/集成测试（27 项：换号、孤儿回滚、重传幂等、并发入队、停收状态机与交错、
+#    失败补交、带原库重启恢复等）
 python -m pytest tests/
 
-# 2) 端到端自测：自动用 gunicorn 拉起真实服务，27 项断言
-#    （并发 12 单 + 3 万单合库重叠、失败回滚计数、重传幂等、完整性）
+# 2) 端到端自测：自动用 gunicorn 拉起真实服务并在同一数据目录上重启，56 项断言
+#    （并发 12 单 + 3 万单合库重叠、失败回滚、重传幂等、停收/上传交错、失败补交、
+#     重启续跑、其他门店照常、完整性）
 python scripts/selftest.py
 
-# 3) 随仓库样例 + SEED_DEMO 演示路径冒烟
+# 3) 随仓库样例 + SEED_DEMO 演示路径冒烟（含停收→恢复→补交→退役）
 python scripts/smoke_demo.py
 ```
 

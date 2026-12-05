@@ -1,0 +1,53 @@
+{% extends "base.html" %}
+{% block title %}门店停收/退役 · {{ app_name }}{% endblock %}
+{% block content %}
+<div class="page-head flex-between">
+  <div>
+    <h1>门店停收与退役</h1>
+    <p>门店交完最后一份分库后，在此发起停收：停收后拒收新文件；停收时已登记但尚未完成的批次继续合库，
+       全部成功才可退役；若这些批次有失败，本店恢复收件并列出失败批次，供补交后再次发起。
+       本店此前已受理的同一文件重传，仍回到原批次页。</p>
+  </div>
+  <a class="btn btn-secondary" href="{{ url_for('main.index') }}">← 合库上传</a>
+</div>
+
+<section class="card">
+  <form class="search-bar" method="get" style="margin-bottom:0">
+    <input type="text" name="q" value="{{ q }}" placeholder="按门店编码 / 名称筛选">
+    <button class="btn btn-secondary btn-sm" type="submit">筛选</button>
+    {% if q %}<a class="btn btn-secondary btn-sm" href="{{ url_for('main.stores_page') }}">清除</a>{% endif %}
+  </form>
+</section>
+
+<section class="card">
+  <div class="card-title"><h2>门店列表</h2><span class="small muted">共 {{ stores|length }} 个门店</span></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead>
+        <tr><th>门店编码</th><th>门店名称</th><th>收件状态</th><th>批次</th>
+          <th>未完成批次</th><th>最近停收</th><th></th></tr>
+      </thead>
+      <tbody>
+      {% for s in stores %}
+        <tr>
+          <td class="mono"><a href="{{ url_for('main.store_detail', store_code=s.store_code) }}"><strong>{{ s.store_code }}</strong></a></td>
+          <td>{{ s.store_name or '—' }}</td>
+          <td><span class="badge badge-intake-{{ s.status }}">{{ s.status_label }}</span></td>
+          <td class="num">{{ s.batches|length }}</td>
+          <td class="num">{{ s.batches | selectattr('status', 'in', ['queued', 'processing']) | list | length }}</td>
+          <td>
+            {% if s.latest_stop %}
+              #{{ s.latest_stop.id }} · {{ stop_labels.get(s.latest_stop.status, s.latest_stop.status) }}
+              <div class="small muted">{{ s.latest_stop.started_at[5:16] }}</div>
+            {% else %}<span class="muted">—</span>{% endif %}
+          </td>
+          <td><a class="btn btn-secondary btn-sm" href="{{ url_for('main.store_detail', store_code=s.store_code) }}">查看 / 发起停收</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7"><div class="empty"><span class="icon">🏬</span>还没有门店。先在合库页上传门店分库。</div></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

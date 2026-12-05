@@ -236,6 +236,32 @@ def write_demo_orphan_bad(path: str | Path) -> Path:
     return write_branch(path, store_code=store_code, store_name=store_name, orders=orders, items=items)
 
 
+def write_demo_store_03_fixed(path: str | Path) -> Path:
+    """ST03 补交演示：修正孤儿明细后的同店新文件（订单/明细一一对应）。"""
+    store_code, store_name = "ST03", "东郊便民店"
+    orders = [
+        {"order_no": "ST03-0001", "customer_name": "张敏", "total_amount": 42.0,
+         "status": "已完成", "order_time": "2026-10-01 09:00:00"},
+        {"order_no": "ST03-0002", "customer_name": "陈杰", "total_amount": 88.8,
+         "status": "已完成", "order_time": "2026-10-02 11:20:00"},
+        {"order_no": "ST03-0003", "customer_name": "刘洋", "total_amount": 19.9,
+         "status": "已完成", "order_time": "2026-10-03 18:05:00"},
+    ]
+    items = [
+        {"order_no": "ST03-0001", "line_no": 1, "sku": "SKU-1001", "product_name": "农夫山泉 550ml",
+         "quantity": 6, "unit_price": 2.0, "amount": 12.0},
+        {"order_no": "ST03-0001", "line_no": 2, "sku": "SKU-1003", "product_name": "可口可乐 330ml",
+         "quantity": 10, "unit_price": 3.0, "amount": 30.0},
+        {"order_no": "ST03-0002", "line_no": 1, "sku": "SKU-1008", "product_name": "徐福记沙琪玛 526g",
+         "quantity": 2, "unit_price": 19.9, "amount": 39.8},
+        {"order_no": "ST03-0002", "line_no": 2, "sku": "SKU-1007", "product_name": "伊利纯牛奶 12 盒",
+         "quantity": 1, "unit_price": 49.0, "amount": 49.0},
+        {"order_no": "ST03-0003", "line_no": 1, "sku": "SKU-1004", "product_name": "奥利奥夹心饼干",
+         "quantity": 1, "unit_price": 19.9, "amount": 19.9},
+    ]
+    return write_branch(path, store_code=store_code, store_name=store_name, orders=orders, items=items)
+
+
 def write_stress_branch(path: str | Path, store_code: str, order_count: int = 20000,
                         items_per_order: int = 2) -> Path:
     """生成大分库用于并发/排队自测（真实工作量，不注入人为延迟）。"""

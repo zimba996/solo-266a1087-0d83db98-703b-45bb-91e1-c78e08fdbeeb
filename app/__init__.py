@@ -44,6 +44,12 @@ def create_app() -> Flask:
         queue.start()
         atexit.register(queue.stop)
 
+    # 重启后继续推进原停收：丢弃的 waiting 停收按最新批次结果落到可退役/恢复收件。
+    # 队列恢复已把 interrupted 批次重新入队，成员批次的终态由 run_merge 再次推进。
+    from . import intake
+
+    intake.reconcile_all_stops(settings.db_path)
+
     from .routes import bp
     app.register_blueprint(bp)
 

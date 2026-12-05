@@ -1,0 +1,178 @@
+{% extends "base.html" %}
+{% block title %}门店 {{ store_code }} · 停收/退役 · {{ app_name }}{% endblock %}
+{% block content %}
+{% set status = ov.status %}
+{% set latest = ov.latest_stop %}
+{% set detail = ov.detail %}
+<div class="page-head flex-between">
+  <div>
+    <h1>门店 <span class="mono">{{ store_code }}</span>
+      <span id="store-status-badge" class="badge badge-intake-{{ status }}">{{ intake_labels.get(status, status) }}</span>
+    </h1>
+    <p>
+      {% if ov.store_name %}{{ ov.store_name }} · {% endif %}
+      共 {{ ov.batches|length }} 个批次 ·
+      {% if latest and latest.status == 'restored' %}
+        <span style="color:var(--red)">此前 {{ latest.failed_count }} 个停收批次失败，已恢复收件</span>
+      {% elif latest %}最近停收 #{{ latest.id }}：{{ stop_labels.get(latest.status, latest.status) }}{% else %}尚未发起停收{% endif %}
+    </p>
+  </div>
+  <div class="flex" style="display:flex;gap:8px;flex-wrap:wrap">
+    <a class="btn btn-secondary" href="{{ url_for('main.stores_page') }}">← 门店列表</a>
+    <a class="btn btn-secondary" href="{{ url_for('main.lookup_page', store_code=store_code) }}">按门店查单</a>
+    {% if status == 'open' %}
+      <form method="post" action="{{ url_for('main.store_stop', store_code=store_code) }}"
+            onsubmit="return confirm('确认对门店 {{ store_code }} 发起停收？生效后将拒收新的分库文件。');">
+        <button type="submit" class="btn btn-danger-ghost">发起停收</button>
+      </form>
+    {% elif status == 'retirable' %}
+      <form method="post" action="{{ url_for('main.store_retire', store_code=store_code) }}"
+            onsubmit="return confirm('确认门店 {{ store_code }} 退役？确认后不可再上传任何文件。');">
+        <button type="submit" class="btn btn-primary">确认退役</button>
+      </form>
+    {% endif %}
+  </div>
+</div>
+
+{% if status == 'stopping' %}
+<section class="card" id="store-panel" data-store-code="{{ store_code }}">
+  <h2><span class="spinner"></span>停收已生效，等待 {{ latest.member_count }} 个已登记批次完成……</h2>
+  <div class="alert-box alert-info">
+    停收生效前已登记、尚未完成的批次继续合库；这些批次全部成功后才显示“可退役”。
+    期间本店新文件一律拒收，已受理文件的重复上传仍回到原批次页。
+  </div>
+</section>
+{% elif status == 'retirable' %}
+<section class="card">
+  <h2 style="color:var(--green)">✅ 停收批次全部合库成功，门店可退役</h2>
+  <div class="alert-box alert-info">
+    停收生效时 {{ latest.member_count }} 个未完成批次均已成功；确认退役后本店不再受理任何上传。
+  </div>
+</section>
+{% elif status == 'retired' %}
+<section class="card">
+  <h2>门店已退役</h2>
+  <div class="alert-box alert-info">
+    停收批次均已成功处理，退役确认于 {{ latest.retired_at if latest else '—' }}。
+    {% if latest %}本次停收成员批次 {{ latest.member_count }} 个。{% endif %}
+  </div>
+</section>
+{% elif latest and latest.status == 'restored' %}
+<section class="card">
+  <h2 style="color:var(--red)">⚠ 停收批次存在失败，已恢复收件</h2>
+  <div class="alert-box alert-error">
+    停收期间登记的批次中有 {{ latest.failed_count }} 个失败。门店已恢复收件，
+    请在下方失败批次中下载/修正分库后补交（新文件），再次发起停收。
+    此前已受理的同一文件重传仍会回到原批次页，不会重复迁入。
+  </div>
+</section>
+{% endif %}
+
+{% if detail and detail.failures %}
+<section class="card">
+  <div class="card-title"><h2>失败批次（需门店补交）</h2><span class="badge badge-failed">{{ detail.failures|length }}</span></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>批次</th><th>文件名</th><th>失败类型</th><th>原因</th><th>时间</th><th></th></tr></thead>
+      <tbody>
+      {% for f in detail.failures %}
+        <tr>
+          <td><a href="{{ url_for('main.batch_detail', batch_id=f.id) }}">#{{ f.id }}</a></td>
+          <td class="mono small">{{ f.filename }}</td>
+          <td><span class="badge badge-failed">{{ f.error_kind or 'unknown' }}</span></td>
+          <td class="small">{{ f.message }}</td>
+          <td class="small muted">{{ (f.finished_at or f.created_at)[5:16] }}</td>
+          <td><a class="btn btn-secondary btn-sm" href="{{ url_for('main.batch_detail', batch_id=f.id) }}">查看</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endif %}
+
+{% if detail %}
+<section class="card">
+  <div class="card-title">
+    <h2>本次停收快照（#{{ detail.stop.id }}）</h2>
+    <span class="badge badge-intake-{{ status }}">{{ stop_labels.get(detail.stop.status, detail.stop.status) }}</span>
+  </div>
+  <dl class="kv">
+    <dt>状态</dt><dd>{{ stop_labels.get(detail.stop.status, detail.stop.status) }}</dd>
+    <dt>发起时间</dt><dd>{{ detail.stop.started_at }}</dd>
+    <dt>判定时间</dt><dd>{{ detail.stop.finished_at or '—（等待中）' }}</dd>
+    <dt>登记下限</dt><dd>批次 #{{ detail.stop.cutoff_batch_id }} 及更早</dd>
+    <dt>成员批次</dt><dd>{{ detail.stop.member_count }} 个（停收生效时已登记、尚未完成）</dd>
+    <dt>失败数</dt><dd>{{ detail.stop.failed_count }}</dd>
+  </dl>
+  {% if detail.members %}
+  <div class="table-wrap mt-3">
+    <table class="data">
+      <thead><tr><th>成员批次</th><th>文件名</th><th>状态</th><th class="num">迁入订单</th><th>完成时间</th><th></th></tr></thead>
+      <tbody>
+      {% for m in detail.members %}
+        <tr>
+          <td><a href="{{ url_for('main.batch_detail', batch_id=m.id) }}">#{{ m.id }}</a></td>
+          <td class="mono small">{{ m.filename }}</td>
+          <td><span class="badge badge-{{ m.status }}">
+            {{ {'queued':'排队中','processing':'合库中','succeeded':'成功','failed':'失败'}.get(m.status, m.status) }}</span></td>
+          <td class="num">{{ m.inserted_orders if m.status == 'succeeded' else '—' }}</td>
+          <td class="small muted">{{ (m.finished_at or '')[:19] or '—' }}</td>
+          <td><a class="btn btn-secondary btn-sm" href="{{ url_for('main.batch_detail', batch_id=m.id) }}">查看</a></td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="small muted mt-2">本次停收生效时没有已登记未完成的批次。</p>
+  {% endif %}
+</section>
+{% endif %}
+
+<section class="card">
+  <div class="card-title"><h2>本店全部批次</h2><span class="small muted">{{ ov.batches|length }} 个</span></div>
+  <div class="table-wrap">
+    <table class="data">
+      <thead><tr><th>批次</th><th>文件名</th><th>状态</th><th class="num">订单 / 换号</th><th>提交时间</th><th></th></tr></thead>
+      <tbody>
+      {% for b in ov.batches %}
+        <tr>
+          <td>#{{ b.id }}</td>
+          <td class="mono small">{{ b.filename }}</td>
+          <td><span class="badge badge-{{ b.status }}">
+            {{ {'queued':'排队中','processing':'合库中','succeeded':'成功','failed':'失败'}.get(b.status, b.status) }}</span></td>
+          <td class="num">{{ b.inserted_orders or b.total_orders }} / {{ b.renumbered }}</td>
+          <td class="small muted">{{ b.created_at[5:16] }}</td>
+          <td><a class="btn btn-secondary btn-sm" href="{{ url_for('main.batch_detail', batch_id=b.id) }}">查看</a></td>
+        </tr>
+      {% else %}
+        <tr><td colspan="6"><div class="empty">该门店还没有批次。</div></td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{% if status == 'stopping' %}
+<script>
+  // 停收判定完成后自动刷新页面，显示可退役或失败补交
+  (function () {
+    var box = document.getElementById("store-panel");
+    if (!box) return;
+    var code = box.getAttribute("data-store-code");
+    var timer = setInterval(function () {
+      fetch("/stores/" + encodeURIComponent(code) + "/status", { headers: { "Accept": "application/json" } })
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d.found && d.store.status !== "stopping") {
+            clearInterval(timer);
+            window.location.reload();
+          }
+        })
+        .catch(function () {});
+    }, 900);
+  })();
+</script>
+{% endif %}
+{% endblock %}

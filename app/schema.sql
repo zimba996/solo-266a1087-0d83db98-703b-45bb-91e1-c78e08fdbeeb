@@ -110,3 +110,47 @@ CREATE TABLE IF NOT EXISTS counters (
     name   TEXT PRIMARY KEY,
     value  INTEGER NOT NULL DEFAULT 0
 );
+
+
+-- ---------------------------------------------------------------- 门店停收 / 退役
+-- 每个门店的收件状态：
+--   open     正常收件
+--   stopping 停收已生效，等待停收时已登记的批次处理完
+--   retirable 全部登记批次成功，等待运维确认退役
+--   retired  已确认退役
+CREATE TABLE IF NOT EXISTS store_intake (
+    store_code  TEXT PRIMARY KEY,
+    status      TEXT NOT NULL DEFAULT 'open',
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_intake_status ON store_intake(status);
+
+-- 每次“发起停收”的档案；失败补交后再次发起会新建一条。
+--   waiting   等待登记批次完成
+--   retirable 全部成功，可退役
+--   restored  有批次失败，已恢复收件（等待门店补交后再次发起）
+--   retired   已确认退役
+CREATE TABLE IF NOT EXISTS intake_stops (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    store_code      TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'waiting',
+    cutoff_batch_id INTEGER NOT NULL DEFAULT 0,
+    member_count    INTEGER NOT NULL DEFAULT 0,
+    failed_count    INTEGER NOT NULL DEFAULT 0,
+    started_at      TEXT NOT NULL,
+    finished_at     TEXT,
+    retired_at      TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_stops_store ON intake_stops(store_code, id);
+
+-- 停收生效时“已登记但尚未完成”的批次快照；只有这些批次的最终结果决定
+-- 本次停收是“可退役”还是“恢复收件”。更早的历史失败批次不属于本次停收。
+CREATE TABLE IF NOT EXISTS intake_stop_batches (
+    stop_id   INTEGER NOT NULL REFERENCES intake_stops(id),
+    batch_id  INTEGER NOT NULL REFERENCES merge_batches(id),
+    UNIQUE (stop_id, batch_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_stop_batches_batch ON intake_stop_batches(batch_id);

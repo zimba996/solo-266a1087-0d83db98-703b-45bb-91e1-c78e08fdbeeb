@@ -181,3 +181,9 @@ code.schema { background: var(--gray-soft); padding: 1px 6px; border-radius: 5px
 .queue-pill { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--muted); }
 .dot-live { width: 8px; height: 8px; border-radius: 50%; background: var(--green); }
 .dot-live.off { background: #9ca3af; }
+
+/* 门店停收 / 退役状态 */
+.badge-intake-open { background: var(--gray-soft); color: #4b5563; }
+.badge-intake-stopping { background: var(--amber-soft); color: var(--amber); }
+.badge-intake-retirable { background: var(--green-soft); color: var(--green); }
+.badge-intake-retired { background: #e5e7eb; color: #374151; }

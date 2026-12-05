@@ -18,6 +18,7 @@
       <a href="{{ url_for('main.lookup_page') }}" class="{{ 'active' if request.endpoint == 'main.lookup_page' }}">客服查单</a>
       <a href="{{ url_for('main.order_new') }}" class="{{ 'active' if request.endpoint == 'main.order_new' }}">中心开单</a>
       <a href="{{ url_for('main.orders_list') }}" class="{{ 'active' if request.endpoint == 'main.orders_list' }}">中心订单</a>
+      <a href="{{ url_for('main.stores_page') }}" class="{{ 'active' if request.endpoint in ('main.stores_page', 'main.store_detail') }}">门店停收/退役</a>
     </nav>
   </div>
 </header>

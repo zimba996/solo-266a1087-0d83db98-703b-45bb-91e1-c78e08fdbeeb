@@ -2,7 +2,7 @@
 """生成仓库自带的演示分库样例到 samples/。
 
 用法：
-    python scripts/make_samples.py            # 生成 3 个演示分库
+    python scripts/make_samples.py            # 生成 4 个演示分库
     python scripts/make_samples.py --stress /tmp/stress.db --orders 20000
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from app.samplegen import (
     write_demo_orphan_bad,
     write_demo_store_01,
     write_demo_store_02,
+    write_demo_store_03_fixed,
     write_stress_branch,
 )
 
@@ -35,6 +36,7 @@ def main() -> int:
         ("branch_store_01.db", write_demo_store_01),
         ("branch_store_02.db", write_demo_store_02),
         ("branch_bad_orphan.db", write_demo_orphan_bad),
+        ("branch_store_03_fixed.db", write_demo_store_03_fixed),
     ]
     for name, fn in targets:
         path = out / name

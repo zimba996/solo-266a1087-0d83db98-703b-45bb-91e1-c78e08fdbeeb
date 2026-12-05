@@ -8,6 +8,7 @@
 | `branch_store_01.db` | `ST01` 城南旗舰店 | 21 张订单、37 条明细 | 含原单号 `SO-1001`，与 Compose 首次启动写入的中心演示单重号 → 换号为 `SO-1001-ST01` |
 | `branch_store_02.db` | `ST02` 城北万达店 | 16 张订单、37 条明细 | 含重号 `SO-1002` → 换号为 `SO-1002-ST02` |
 | `branch_bad_orphan.db` | `ST03` 东郊便民店 | 3 张订单、7 条明细 | 其中 2 条明细引用不存在的原单号 `ST03-GHOST-9` → 合库失败，订单/明细/对照全部回滚 |
+| `branch_store_03_fixed.db` | `ST03` 东郊便民店 | 3 张订单、5 条明细 | 修正孤儿明细后的补交文件；失败批次恢复收件后上传它即可成功，再次停收可退役 |
 
 ## 典型演示流程（Docker Compose）
 
@@ -22,7 +23,12 @@ docker compose up --build
 3. 打开“客服查单”，输入门店 `ST01` + 原单号 `SO-1001`，可查到换号后的中心订单与 3 条明细；
 4. 上传 `branch_bad_orphan.db`（门店 `ST03`）→ 批次失败并提示孤儿明细，查单为空；
 5. 再次上传 `branch_store_01.db`（同门店同文件）→ 直接回到批次 #1，提示首次记录，无重复迁入；
-6. 合库进行中可在“中心开单”页提交订单，任务页显示真实等待时长。
+6. 合库进行中可在“中心开单”页提交订单，任务页显示真实等待时长；
+7. 打开“门店停收/退役”，对 `ST03` 发起停收：因失败批次被恢复收件并列出失败批次；
+   上传 `branch_store_03_fixed.db` 补交成功；再次发起停收 → 可退役 → 确认退役；
+   退役后重传该文件仍回到原批次页，新文件被拒；
+8. 停收与上传交错：先打开大分库上传使其进入合库，再立即发起停收，停收快照会包含
+   “已登记但尚未完成”的批次并等待其合库完成；若停收先生效，随后上传会被拒。
 
 > 本地不用 Docker 时：`pip install -r requirements.txt` 后
 > `SEED_DEMO=1 python run.py`，访问 http://127.0.0.1:5000 ，效果相同。
@@ -30,6 +36,6 @@ docker compose up --build
 ## 重新生成 / 压测样例
 
 ```bash
-python scripts/make_samples.py                         # 重新生成上面三个文件
+python scripts/make_samples.py                         # 重新生成上面四个文件
 python scripts/make_samples.py --stress /tmp/stress.db --orders 30000
 ```

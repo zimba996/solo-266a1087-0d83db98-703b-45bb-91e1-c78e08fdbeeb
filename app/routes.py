@@ -19,8 +19,10 @@ from flask import (
 )
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from . import intake
 from .config import settings
 from .db import connect, query_all
+from .intake import IntakeError, StoreIntakeClosedError
 from .queue import get_job
 from .services import (
     create_batch,
@@ -64,12 +66,24 @@ def index():
             "mappings": con.execute("SELECT COUNT(*) c FROM number_mappings").fetchone()["c"],
             "batches_ok": con.execute("SELECT COUNT(*) c FROM merge_batches WHERE status='succeeded'").fetchone()["c"],
             "batches_failed": con.execute("SELECT COUNT(*) c FROM merge_batches WHERE status='failed'").fetchone()["c"],
+            "retirable": con.execute("SELECT COUNT(*) c FROM store_intake WHERE status='retirable'").fetchone()["c"],
+            "stopping": con.execute("SELECT COUNT(*) c FROM store_intake WHERE status='stopping'").fetchone()["c"],
         }
+        # 只展示处于停收/可退役/已退役的门店，避免首页过长
+        intake_rows = con.execute(
+            """SELECT i.store_code, i.status,
+                      COALESCE(s.store_name, '') AS store_name,
+                      (SELECT COUNT(*) FROM intake_stops st WHERE st.store_code=i.store_code
+                       AND st.status='waiting') AS waiting_stops
+               FROM store_intake i LEFT JOIN stores s ON s.store_code=i.store_code
+               WHERE i.status <> 'open' ORDER BY i.updated_at DESC"""
+        ).fetchall()
     finally:
         con.close()
     return render_template(
         "index.html",
         batches=batches, queue_counts=queue_counts, stores=stores, stats=stats,
+        intake_rows=intake_rows, intake_labels=intake.STATUS_LABELS,
     )
 
 
@@ -100,7 +114,8 @@ def merge_upload():
         flash(f"上传文件读取失败：{exc}", "error")
         return redirect(url_for("main.index"))
 
-    # 同一门店重传同一文件：直接返回首次批次与首次单号对照
+    # 同一门店重传同一文件：直接返回首次批次与首次单号对照。
+    # 该幂等路径不登记新批次，因此停收/退役后的同一文件重传仍回到原批次页。
     existing = find_batch_by_file(settings.db_path, store_code, digest)
     if existing is not None:
         dest.unlink(missing_ok=True)  # 本次重复上传的临时副本无需保留
@@ -122,6 +137,11 @@ def merge_upload():
             sha256=digest,
             file_size=file_size,
         )
+    except StoreIntakeClosedError as exc:
+        # 停收先生效、上传后到：拒绝新文件，不保留临时副本
+        dest.unlink(missing_ok=True)
+        flash(str(exc), "error")
+        return redirect(url_for("main.index"))
     except sqlite3.IntegrityError:
         # 并发重传竞态：另一请求已抢先创建 (门店, 文件哈希) 批次，按幂等返回首次
         race = find_batch_by_file(settings.db_path, store_code, digest)
@@ -138,8 +158,10 @@ def merge_upload():
         flash(f"批次创建失败：{type(exc).__name__}: {exc}", "error")
         return redirect(url_for("main.index"))
 
-    job = current_app.queue.enqueue("merge", {"batch_id": batch_id})  # type: ignore[attr-defined]
-    current_app.logger.info("merge batch #%s enqueued as job %s", batch_id, job["job_uuid"])
+    # create_batch 已在同一事务内写入 merge 任务行（避免登记与入队间出现窗口），
+    # 这里只把它交给进程内队列；重启恢复时会从 jobs 表重新装载。
+    current_app.queue.wake()  # type: ignore[attr-defined]
+    current_app.logger.info("merge batch #%s registered and queued", batch_id)
     return redirect(url_for("main.batch_detail", batch_id=batch_id))
 
 
@@ -204,6 +226,76 @@ def batch_status(batch_id: int):
         return jsonify({"found": True, "batch": dict(batch)})
     finally:
         con.close()
+
+
+# ---------------------------------------------------------------- 门店停收 / 退役
+
+@bp.route("/stores")
+def stores_page():
+    query = request.args.get("q", "").strip()
+    overviews = intake.all_store_overviews(settings.db_path)
+    if query:
+        ql = query.lower()
+        overviews = [o for o in overviews
+                     if ql in o["store_code"].lower() or ql in (o.get("store_name") or "").lower()]
+    return render_template(
+        "stores.html", stores=overviews, q=query, intake_labels=intake.STATUS_LABELS,
+        stop_labels=intake.STOP_LABELS, status_labels=intake.STATUS_LABELS,
+    )
+
+
+@bp.route("/stores/<store_code>")
+def store_detail(store_code: str):
+    if not intake.store_exists(settings.db_path, store_code):
+        abort(404)
+    ov = intake.store_overview(settings.db_path, store_code)
+    return render_template(
+        "store_detail.html", ov=ov, store_code=store_code,
+        intake_labels=intake.STATUS_LABELS, stop_labels=intake.STOP_LABELS,
+        status_labels=intake.STATUS_LABELS,
+    )
+
+
+@bp.route("/stores/<store_code>/stop", methods=["POST"])
+def store_stop(store_code: str):
+    try:
+        result = intake.initiate_stop(settings.db_path, store_code)
+    except IntakeError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("main.store_detail", store_code=store_code))
+    if result["outcome"] == intake.STOP_RETIRABLE:
+        flash(f"停收已生效：门店「{store_code}」无未完成批次，可直接退役。", "success")
+    elif result["outcome"] == intake.STOP_RESTORED:
+        flash(
+            f"停收已生效，但门店「{store_code}」存在失败批次，已恢复收件，请门店补交后再次发起。",
+            "error",
+        )
+    else:
+        flash(
+            f"停收已生效：{result['member_count']} 个已登记但尚未完成的批次将继续合库，"
+            "全部成功后才可退役。",
+            "info",
+        )
+    return redirect(url_for("main.store_detail", store_code=store_code))
+
+
+@bp.route("/stores/<store_code>/retire", methods=["POST"])
+def store_retire(store_code: str):
+    try:
+        intake.retire_store(settings.db_path, store_code)
+    except IntakeError as exc:
+        flash(str(exc), "error")
+        return redirect(url_for("main.store_detail", store_code=store_code))
+    flash(f"门店「{store_code}」已退役。", "success")
+    return redirect(url_for("main.store_detail", store_code=store_code))
+
+
+@bp.route("/stores/<store_code>/status")
+def store_status_api(store_code: str):
+    if not intake.store_exists(settings.db_path, store_code):
+        return jsonify({"found": False}), 404
+    ov = intake.store_overview(settings.db_path, store_code)
+    return jsonify({"found": True, "store": ov})
 
 
 # ---------------------------------------------------------------- 客服查单
